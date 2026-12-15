@@ -43,6 +43,22 @@ Feature: Ticket Listing
     Then the command should succeed
     And the output should contain "<- [list-0002]"
 
+  Scenario: List ignores field-like lines after a rule in the body
+    Given a ticket file "list-0001.md" with content
+      """
+      ---
+      id: list-0001
+      status: open
+      deps: []
+      ---
+      # Ruled ticket
+
+      ---
+      status: closed
+      """
+    When I run "tikket ls"
+    Then the output should match pattern "list-0001\s+\[open\]"
+
   Scenario: List with no tickets returns nothing
     When I run "tikket ls"
     Then the command should succeed

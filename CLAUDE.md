@@ -28,8 +28,13 @@ Key functions:
   (`deps`). Use these rather than grep/sed so `nw-fix` never matches `nw-fix-login`
 - `has_tickets()` - Guard for awk passes over `"$TICKETS_DIR"/*.md`; an unmatched glob reaches
   awk literally and fails, so call this first in any new bulk command
+- `array_add()` / `validate_tag()` / `known_tags()` / `warn_unknown_tags()` - Tag handling;
+  `.tickets/.tags` is optional and only produces warnings and `check` reports
 - `cmd_*()` - Command handlers
-- `cmd_ready()`, `cmd_blocked()`, `cmd_ls()` - awk-based bulk listing with sorting
+- `cmd_ls()`, `cmd_ready()`, `cmd_blocked()`, `cmd_closed()` - awk-based bulk listing. They
+  share `parse_list_filter()` (option parsing into `F_*` globals), `list_awk()` (passes the
+  filters to awk) and `LIST_AWK` (reads every ticket into arrays and provides `passes()`);
+  each appends its own `END` block, which calls `finish_scan()` first. Add new filters there
 
 Dependencies: bash, sed, awk, find, grep.
 

@@ -156,7 +156,45 @@ array_remove() {
     echo "[$out]"
 }
 
-# Ensure tickets directory exists
+# Append an element to a YAML inline array, printing the new array
+array_add() {
+    local inner="${1#[}"
+    inner="${inner%]}"
+    if [[ -z "${inner// /}" ]]; then
+        echo "[$2]"
+    else
+        echo "[$inner, $2]"
+    fi
+}
+
+# A tag is one word that does not start with + or - and holds none of: , [ ] #
+validate_tag() {
+    local tag="$1"
+    if [[ -z "$tag" || "$tag" == [-+]* || "$tag" == *[][,#[:space:]]* ]]; then
+        echo "Error: invalid tag '$tag'. A tag is one word without commas, brackets or #, and does not start with + or -" >&2
+        return 1
+    fi
+}
+
+# Print the known tags from .tickets/.tags, one per line. The file lists tags separated by
+# spaces or newlines; # starts a comment.
+known_tags() {
+    awk '{ sub(/#.*/, ""); for (i = 1; i <= NF; i++) print $i }' "$TICKETS_DIR/.tags"
+}
+
+# Warn on stderr about each given tag that is missing from .tickets/.tags, if that file exists
+warn_unknown_tags() {
+    [[ -f "$TICKETS_DIR/.tags" ]] || return 0
+    local known tag
+    known=$(known_tags)
+    for tag in "$@"; do
+        [[ -z "$tag" ]] && continue
+        if ! grep -qxF -- "$tag" <<< "$known"; then
+            echo "Warning: tag '$tag' is not in $TICKETS_DIR/.tags" >&2
+        fi
+    done
+}
+
 # True if the tickets directory holds at least one ticket. Bulk awk passes over
 # "$TICKETS_DIR"/*.md must check this first: an unmatched glob reaches awk literally.
 has_tickets() {
@@ -288,11 +326,109 @@ validate_priority() {
     return 1
 }
 
-# Validates the type and priority filters of a listing command; empty means unset.
-validate_list_filters() {
-    [[ -z "$1" ]] || validate_type "$1" || return 1
-    [[ -z "$2" ]] || validate_priority "$2" || return 1
+# Filters shared by the listing commands (ls, ready, next, blocked, closed), set by
+# parse_list_filter. Tag lists are comma-separated; a ticket must have every tag in
+# F_TAGS and none in F_NOT_TAGS.
+F_ASSIGNEE="" F_TAGS="" F_NOT_TAGS="" F_TYPE="" F_PRIORITY="" F_STANDALONE=0 F_SHIFT=1
+
+# Consumes one filter option from the front of the arguments, setting F_SHIFT to the number
+# of arguments it used. Returns 1 if the first argument is not a filter.
+parse_list_filter() {
+    F_SHIFT=1
+    case "$1" in
+        -a) need_value -a $#; F_ASSIGNEE="$2"; F_SHIFT=2 ;;
+        --assignee=*) F_ASSIGNEE="${1#--assignee=}" ;;
+        -T) need_value -T $#; F_TAGS="${F_TAGS:+$F_TAGS,}$2"; F_SHIFT=2 ;;
+        --tag=*) F_TAGS="${F_TAGS:+$F_TAGS,}${1#--tag=}" ;;
+        --not-tag=*) F_NOT_TAGS="${F_NOT_TAGS:+$F_NOT_TAGS,}${1#--not-tag=}" ;;
+        -t) need_value -t $#; F_TYPE="$2"; F_SHIFT=2 ;;
+        --type=*) F_TYPE="${1#--type=}" ;;
+        -p) need_value -p $#; F_PRIORITY="$2"; F_SHIFT=2 ;;
+        --priority=*) F_PRIORITY="${1#--priority=}" ;;
+        --standalone) F_STANDALONE=1 ;;
+        *) return 1 ;;
+    esac
 }
+
+# Validates the type and priority filters; empty means unset.
+validate_list_filters() {
+    [[ -z "$F_TYPE" ]] || validate_type "$F_TYPE" || return 1
+    [[ -z "$F_PRIORITY" ]] || validate_priority "$F_PRIORITY" || return 1
+}
+
+# Runs awk with the shared filter variables set; the caller passes any further options,
+# the program and the files
+list_awk() {
+    awk -v assignee_filter="$F_ASSIGNEE" -v tag_filter="$F_TAGS" -v not_tag_filter="$F_NOT_TAGS" \
+        -v type_filter="$F_TYPE" -v priority_filter="$F_PRIORITY" -v standalone="$F_STANDALONE" "$@"
+}
+
+# awk shared by the listing commands. It reads every ticket into arrays keyed by id, with
+# order[1..nids] in file order, and provides passes(id, prio) for the shared filters. Each
+# command appends its own END block, which must call finish_scan() first.
+LIST_AWK='
+BEGIN { FS = ": " }
+FNR == 1 {
+    if (prev_file) store()
+    fm = 0; id = ""; status = ""; title = ""; deps = ""; priority = ""; assignee = ""
+    tags = ""; type = ""; parent = ""; closed = ""; created = ""; resolution = ""
+    prev_file = FILENAME
+}
+/^---$/ && fm < 2 { fm++; next }
+fm == 1 && /^id:/ { id = $2 }
+fm == 1 && /^status:/ { status = $2 }
+fm == 1 && /^type:/ { type = $2 }
+fm == 1 && /^priority:/ { priority = $2 }
+fm == 1 && /^assignee:/ { assignee = $2 }
+fm == 1 && /^parent:/ { parent = $2 }
+fm == 1 && /^closed:/ { closed = $2 }
+fm == 1 && /^created:/ { created = $2 }
+fm == 1 && /^resolution:/ { resolution = $2 }
+fm == 1 && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
+fm == 1 && /^deps:/ { deps = $2; gsub(/[\[\] ]/, "", deps) }
+fm == 2 && /^# / && title == "" { title = substr($0, 3) }
+function store() {
+    if (id == "") return
+    if (!(id in statuses)) order[++nids] = id
+    statuses[id] = status
+    titles[id] = title
+    deps_raw[id] = deps
+    priorities[id] = (priority != "") ? priority : 2
+    types[id] = (type != "") ? type : "task"
+    assignees[id] = assignee
+    all_tags[id] = tags
+    parents[id] = parent
+    closed_at[id] = closed
+    created_at[id] = created
+    resolutions[id] = resolution
+}
+# Stores the last ticket and records the tickets that an epic depends on
+function finish_scan(    k, i, n, arr) {
+    if (prev_file) store()
+    for (k = 1; k <= nids; k++) {
+        if (types[order[k]] != "epic") continue
+        n = split(deps_raw[order[k]], arr, ",")
+        for (i = 1; i <= n; i++) epic_deps[arr[i]] = 1
+    }
+}
+function has_tag(tags_str, tag,    i, n, arr) {
+    n = split(tags_str, arr, ",")
+    for (i = 1; i <= n; i++) if (arr[i] == tag) return 1
+    return 0
+}
+# True if a ticket passes the shared filters; prio is the priority the filter compares
+function passes(id, prio,    i, n, arr) {
+    if (assignee_filter != "" && assignees[id] != assignee_filter) return 0
+    if (type_filter != "" && types[id] != type_filter) return 0
+    if (priority_filter != "" && prio + 0 != priority_filter + 0) return 0
+    n = split(tag_filter, arr, ",")
+    for (i = 1; i <= n; i++) if (arr[i] != "" && !has_tag(all_tags[id], arr[i])) return 0
+    n = split(not_tag_filter, arr, ",")
+    for (i = 1; i <= n; i++) if (arr[i] != "" && has_tag(all_tags[id], arr[i])) return 0
+    if (standalone && (types[id] == "epic" || parents[id] != "" || (id in epic_deps))) return 0
+    return 1
+}
+'
 
 validate_resolution() {
     local resolution="$1"
@@ -603,6 +739,12 @@ cmd_create() {
         fi
     } > "$file"
 
+    if [[ -n "$tags" ]]; then
+        local -a tag_list
+        IFS=',' read -r -a tag_list <<< "${tags// /}"
+        warn_unknown_tags "${tag_list[@]}"
+    fi
+
     echo "$id"
 }
 
@@ -746,6 +888,9 @@ cmd_set() {
             else
                 value="${value// /}"
                 update_yaml_field "$file" "tags" "[${value//,/, }]"
+                local -a tag_list
+                IFS=',' read -r -a tag_list <<< "$value"
+                warn_unknown_tags "${tag_list[@]}"
             fi
             ;;
         status|deps|id|created|closed|resolution)
@@ -759,6 +904,87 @@ cmd_set() {
     esac
 
     echo "Updated $id: $field"
+}
+
+# Add and remove single tags: X or +X adds, -X removes. Prints the resulting tags.
+cmd_tag() {
+    if [[ $# -lt 2 ]]; then
+        echo "Usage: $(basename "$0") tag <id> [+]tag... [-tag...]" >&2
+        echo "Adds each tag (bare or with +) and removes each tag given with -" >&2
+        return 1
+    fi
+
+    local file id
+    file=$(ticket_path "$1") || return 1
+    id=$(basename "$file" .md)
+    shift
+
+    local tags arg tag
+    local -a added=()
+    tags=$(yaml_field "$file" "tags" || true)
+    tags="${tags:-[]}"
+
+    # Check every argument before changing anything
+    for arg in "$@"; do
+        tag="${arg#[-+]}"
+        validate_tag "$tag" || return 1
+    done
+
+    for arg in "$@"; do
+        tag="${arg#[-+]}"
+        if [[ "$arg" == -* ]]; then
+            if array_contains "$tags" "$tag"; then
+                tags=$(array_remove "$tags" "$tag")
+            else
+                echo "Note: $id does not have tag '$tag'" >&2
+            fi
+        elif ! array_contains "$tags" "$tag"; then
+            tags=$(array_add "$tags" "$tag")
+            added+=("$tag")
+        fi
+    done
+
+    if [[ "$tags" == "[]" ]]; then
+        remove_yaml_field "$file" "tags"
+    else
+        update_yaml_field "$file" "tags" "$tags"
+    fi
+    warn_unknown_tags ${added[@]+"${added[@]}"}
+
+    echo "$id: $tags"
+}
+
+# List the tags in use with the number of open (including in progress) and closed tickets
+cmd_tags() {
+    has_tickets || return 0
+
+    awk '
+    BEGIN { FS = ": " }
+    FNR == 1 {
+        if (prev_file) store()
+        fm = 0; status = ""; tags = ""
+        prev_file = FILENAME
+    }
+    /^---$/ && fm < 2 { fm++; next }
+    fm == 1 && /^status:/ { status = $2 }
+    fm == 1 && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
+    function store(    i, n, arr) {
+        n = split(tags, arr, ",")
+        for (i = 1; i <= n; i++) {
+            if (arr[i] == "") continue
+            if (status == "closed") closed[arr[i]]++
+            else open[arr[i]]++
+            seen[arr[i]] = 1
+        }
+    }
+    END {
+        if (prev_file) store()
+        for (t in seen) printf "%s\t%d\t%d\n", t, open[t], closed[t]
+    }
+    ' "$TICKETS_DIR"/*.md 2>/dev/null | LC_ALL=C sort | awk -F'\t' '
+    { tag[NR] = $1; open[NR] = $2; closed[NR] = $3; if (length($1) > w) w = length($1) }
+    END { for (i = 1; i <= NR; i++) printf "%-" w "s  %4d open  %4d closed\n", tag[i], open[i], closed[i] }
+    '
 }
 
 cmd_claim() {
@@ -1197,123 +1423,47 @@ cmd_dep() {
 }
 
 cmd_ls() {
-    local status_filter="" assignee_filter="" tag_filter="" type_filter="" priority_filter=""
+    local status_filter=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --status=*) status_filter="${1#--status=}"; shift ;;
-            -a) need_value -a $#; assignee_filter="$2"; shift 2 ;;
-            --assignee=*) assignee_filter="${1#--assignee=}"; shift ;;
-            -T) need_value -T $#; tag_filter="$2"; shift 2 ;;
-            --tag=*) tag_filter="${1#--tag=}"; shift ;;
-            -t) need_value -t $#; type_filter="$2"; shift 2 ;;
-            --type=*) type_filter="${1#--type=}"; shift ;;
-            -p) need_value -p $#; priority_filter="$2"; shift 2 ;;
-            --priority=*) priority_filter="${1#--priority=}"; shift ;;
-            *) shift ;;
+            *) if parse_list_filter "$@"; then shift "$F_SHIFT"; else shift; fi ;;
         esac
     done
-    validate_list_filters "$type_filter" "$priority_filter" || return 1
+    validate_list_filters || return 1
 
     has_tickets || return 0
 
-    awk -v status_filter="$status_filter" -v assignee_filter="$assignee_filter" -v tag_filter="$tag_filter" \
-        -v type_filter="$type_filter" -v priority_filter="$priority_filter" '
-    BEGIN { FS=": "; in_front=0 }
-    FNR==1 {
-        if (prev_file) emit()
-        id=""; status=""; title=""; deps=""; assignee=""; tags=""; type=""; priority=""; in_front=0
-        prev_file=FILENAME
-    }
-    /^---$/ { in_front = !in_front; next }
-    in_front && /^id:/ { id = $2 }
-    in_front && /^status:/ { status = $2 }
-    in_front && /^type:/ { type = $2 }
-    in_front && /^priority:/ { priority = $2 }
-    in_front && /^assignee:/ { assignee = $2 }
-    in_front && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
-    in_front && /^deps:/ {
-        deps = $2
-        gsub(/[\[\] ]/, "", deps)
-    }
-    !in_front && /^# / && title == "" { title = substr($0, 3) }
-    END { if (prev_file) emit() }
-    function has_tag(tags_str, tag,    i, n, arr) {
-        n = split(tags_str, arr, ",")
-        for (i = 1; i <= n; i++) if (arr[i] == tag) return 1
-        return 0
-    }
-    function emit() {
-        if (type == "") type = "task"
-        if (priority == "") priority = 2
-        if (id != "" && (status_filter == "" || status == status_filter) && (assignee_filter == "" || assignee == assignee_filter) && (tag_filter == "" || has_tag(tags, tag_filter)) \
-            && (type_filter == "" || type == type_filter) && (priority_filter == "" || priority + 0 == priority_filter + 0)) {
-            deps_display = (deps != "") ? "[" deps "]" : "[]"
-            gsub(/,/, ", ", deps_display)
-            dep_str = (deps_display != "[]") ? " <- " deps_display : ""
-            printf "%-8s [%s] - %s%s\n", id, status, title, dep_str
+    list_awk -v status_filter="$status_filter" "$LIST_AWK"'
+    END {
+        finish_scan()
+        for (k = 1; k <= nids; k++) {
+            id = order[k]
+            if (status_filter != "" && statuses[id] != status_filter) continue
+            if (!passes(id, priorities[id])) continue
+            dep_str = (deps_raw[id] != "") ? " <- [" deps_raw[id] "]" : ""
+            gsub(/,/, ", ", dep_str)
+            printf "%-8s [%s] - %s%s\n", id, statuses[id], titles[id], dep_str
         }
     }
     ' "$TICKETS_DIR"/*.md 2>/dev/null
 }
 
 cmd_ready() {
-    local assignee_filter="" tag_filter="" type_filter="" priority_filter="" include_active=0
+    local include_active=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -a) need_value -a $#; assignee_filter="$2"; shift 2 ;;
-            --assignee=*) assignee_filter="${1#--assignee=}"; shift ;;
-            -T) need_value -T $#; tag_filter="$2"; shift 2 ;;
-            --tag=*) tag_filter="${1#--tag=}"; shift ;;
-            -t) need_value -t $#; type_filter="$2"; shift 2 ;;
-            --type=*) type_filter="${1#--type=}"; shift ;;
-            -p) need_value -p $#; priority_filter="$2"; shift 2 ;;
-            --priority=*) priority_filter="${1#--priority=}"; shift ;;
             --all) include_active=1; shift ;;
-            *) shift ;;
+            *) if parse_list_filter "$@"; then shift "$F_SHIFT"; else shift; fi ;;
         esac
     done
-    validate_list_filters "$type_filter" "$priority_filter" || return 1
+    validate_list_filters || return 1
 
     has_tickets || return 0
 
-    awk -v assignee_filter="$assignee_filter" -v tag_filter="$tag_filter" -v include_active="$include_active" \
-        -v type_filter="$type_filter" -v priority_filter="$priority_filter" '
-    BEGIN { FS=": "; in_front=0 }
-    FNR==1 {
-        if (prev_file) store()
-        id=""; status=""; title=""; deps=""; priority=""; assignee=""; tags=""; type=""; in_front=0
-        prev_file=FILENAME
-    }
-    /^---$/ { in_front = !in_front; next }
-    in_front && /^id:/ { id = $2 }
-    in_front && /^status:/ { status = $2 }
-    in_front && /^type:/ { type = $2 }
-    in_front && /^priority:/ { priority = $2 }
-    in_front && /^assignee:/ { assignee = $2 }
-    in_front && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
-    in_front && /^deps:/ {
-        deps = $2
-        gsub(/[\[\] ]/, "", deps)
-    }
-    !in_front && /^# / && title == "" { title = substr($0, 3) }
-    function has_tag(tags_str, tag,    i, n, arr) {
-        n = split(tags_str, arr, ",")
-        for (i = 1; i <= n; i++) if (arr[i] == tag) return 1
-        return 0
-    }
-    function store() {
-        if (id != "") {
-            statuses[id] = status
-            titles[id] = title
-            deps_raw[id] = deps
-            priorities[id] = (priority != "") ? priority : 2
-            types[id] = (type != "") ? type : "task"
-            assignees[id] = assignee
-            all_tags[id] = tags
-        }
-    }
+    list_awk -v include_active="$include_active" "$LIST_AWK"'
     END {
-        if (prev_file) store()
+        finish_scan()
 
         # Effective priority: a ticket inherits the most urgent priority of any unclosed
         # ticket that depends on it, directly or transitively. Values only decrease, so
@@ -1335,22 +1485,16 @@ cmd_ready() {
         for (id in statuses) {
             status = statuses[id]
             if (status != "open" && !(include_active && status == "in_progress")) continue
-            if (assignee_filter != "" && assignees[id] != assignee_filter) continue
-            if (tag_filter != "" && !has_tag(all_tags[id], tag_filter)) continue
-            if (type_filter != "" && types[id] != type_filter) continue
             # Filter on effective priority, the value ready sorts by and shows
-            if (priority_filter != "" && eff[id] != priority_filter + 0) continue
+            if (!passes(id, eff[id])) continue
 
-            deps = deps_raw[id]
             ready = 1
-            if (deps != "") {
-                n = split(deps, arr, ",")
-                for (i = 1; i <= n; i++) {
-                    dep = arr[i]
-                    if (dep != "" && statuses[dep] != "closed") {
-                        ready = 0
-                        break
-                    }
+            n = split(deps_raw[id], arr, ",")
+            for (i = 1; i <= n; i++) {
+                dep = arr[i]
+                if (dep != "" && statuses[dep] != "closed") {
+                    ready = 0
+                    break
                 }
             }
             if (ready) {
@@ -1380,60 +1524,29 @@ cmd_ready() {
 }
 
 cmd_closed() {
-    local limit=20 assignee_filter="" tag_filter="" type_filter="" priority_filter=""
+    local limit=20
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --limit=*) limit="${1#--limit=}"; shift ;;
-            -a) need_value -a $#; assignee_filter="$2"; shift 2 ;;
-            --assignee=*) assignee_filter="${1#--assignee=}"; shift ;;
-            -T) need_value -T $#; tag_filter="$2"; shift 2 ;;
-            --tag=*) tag_filter="${1#--tag=}"; shift ;;
-            -t) need_value -t $#; type_filter="$2"; shift 2 ;;
-            --type=*) type_filter="${1#--type=}"; shift ;;
-            -p) need_value -p $#; priority_filter="$2"; shift 2 ;;
-            --priority=*) priority_filter="${1#--priority=}"; shift ;;
-            *) shift ;;
+            *) if parse_list_filter "$@"; then shift "$F_SHIFT"; else shift; fi ;;
         esac
     done
+    validate_list_filters || return 1
+
+    has_tickets || return 0
 
     # Filter closed tickets, sort by closed timestamp (newest first), then limit.
     # Tickets closed before timestamps were recorded sort last, by created time.
-    validate_list_filters "$type_filter" "$priority_filter" || return 1
-    has_tickets || return 0
-    awk -v assignee_filter="$assignee_filter" -v tag_filter="$tag_filter" \
-        -v type_filter="$type_filter" -v priority_filter="$priority_filter" '
-    BEGIN { FS=": "; in_front=0 }
-    FNR==1 {
-        if (prev_file) emit()
-        id=""; status=""; title=""; assignee=""; tags=""; closed=""; created=""; resolution=""; type=""; priority=""; in_front=0
-        prev_file=FILENAME
-    }
-    /^---$/ { in_front = !in_front; next }
-    in_front && /^id:/ { id = $2 }
-    in_front && /^status:/ { status = $2 }
-    in_front && /^type:/ { type = $2 }
-    in_front && /^priority:/ { priority = $2 }
-    in_front && /^assignee:/ { assignee = $2 }
-    in_front && /^closed:/ { closed = $2 }
-    in_front && /^created:/ { created = $2 }
-    in_front && /^resolution:/ { resolution = $2 }
-    in_front && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
-    !in_front && /^# / && title == "" { title = substr($0, 3) }
-    function has_tag(tags_str, tag,    i, n, arr) {
-        n = split(tags_str, arr, ",")
-        for (i = 1; i <= n; i++) if (arr[i] == tag) return 1
-        return 0
-    }
-    function emit() {
-        if (type == "") type = "task"
-        if (priority == "") priority = 2
-        if (id != "" && status == "closed" && (assignee_filter == "" || assignee == assignee_filter) && (tag_filter == "" || has_tag(tags, tag_filter)) \
-            && (type_filter == "" || type == type_filter) && (priority_filter == "" || priority + 0 == priority_filter + 0)) {
-            label = (resolution != "") ? resolution : status
-            printf "%s\t%s\t%-8s [%s] - %s\n", closed, created, id, label, title
+    list_awk "$LIST_AWK"'
+    END {
+        finish_scan()
+        for (k = 1; k <= nids; k++) {
+            id = order[k]
+            if (statuses[id] != "closed" || !passes(id, priorities[id])) continue
+            label = (resolutions[id] != "") ? resolutions[id] : statuses[id]
+            printf "%s\t%s\t%-8s [%s] - %s\n", closed_at[id], created_at[id], id, label, titles[id]
         }
     }
-    END { if (prev_file) emit() }
     ' "$TICKETS_DIR"/*.md 2>/dev/null | LC_ALL=C sort -r | awk -F'\t' -v limit="$limit" 'NR <= limit { print $3 }'
 }
 
@@ -1451,16 +1564,25 @@ cmd_check() {
         return 0
     fi
 
-    awk -v valid_statuses="$VALID_STATUSES" -v valid_types="$VALID_TYPES" -v valid_resolutions="$VALID_RESOLUTIONS" '
+    # Tags are checked against .tickets/.tags only when the file exists
+    local have_known=0 known=""
+    if [[ -f "$TICKETS_DIR/.tags" ]]; then
+        have_known=1
+        known=$(known_tags | tr '\n' ' ')
+    fi
+
+    awk -v valid_statuses="$VALID_STATUSES" -v valid_types="$VALID_TYPES" -v valid_resolutions="$VALID_RESOLUTIONS" \
+        -v have_known="$have_known" -v known="$known" '
     BEGIN {
         FS=": "
         n = split(valid_statuses, a, " "); for (i = 1; i <= n; i++) ok_status[a[i]] = 1
         n = split(valid_types, a, " "); for (i = 1; i <= n; i++) ok_type[a[i]] = 1
         n = split(valid_resolutions, a, " "); for (i = 1; i <= n; i++) ok_res[a[i]] = 1
+        n = split(known, a, " "); for (i = 1; i <= n; i++) ok_tag[a[i]] = 1
     }
     FNR==1 {
         if (prev_file) finish()
-        fm=0; id=""; status=""; type=""; priority=""; deps=""; parent=""; resolution=""; closed=""
+        fm=0; id=""; status=""; type=""; priority=""; deps=""; parent=""; resolution=""; closed=""; tags=""
         name = FILENAME; sub(/.*\//, "", name); sub(/\.md$/, "", name)
         names[++nfiles] = name
         exists[name] = 1
@@ -1476,6 +1598,7 @@ cmd_check() {
     fm == 1 && /^parent:/ { parent = $2 }
     fm == 1 && /^resolution:/ { resolution = $2 }
     fm == 1 && /^closed:/ { closed = $2 }
+    fm == 1 && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
     function report(who, msg) { print who ": " msg; problems++ }
     function finish() {
         if (fm == 1) report(name, "unterminated frontmatter (no closing ---)")
@@ -1491,6 +1614,10 @@ cmd_check() {
         if (resolution != "" && !(resolution in ok_res)) report(name, "invalid resolution " resolution)
         if (status != "closed" && resolution != "") report(name, "resolution set on ticket that is not closed")
         if (status != "closed" && closed != "") report(name, "closed timestamp set on ticket that is not closed")
+        if (have_known) {
+            n = split(tags, arr, ",")
+            for (i = 1; i <= n; i++) if (arr[i] != "" && !(arr[i] in ok_tag)) report(name, "tag " arr[i] " is not in .tags")
+        }
 
         all_deps[name] = deps
         parents[name] = parent
@@ -1530,94 +1657,32 @@ cmd_check() {
 }
 
 cmd_blocked() {
-    local assignee_filter="" tag_filter="" type_filter="" priority_filter=""
     while [[ $# -gt 0 ]]; do
-        case "$1" in
-            -a) need_value -a $#; assignee_filter="$2"; shift 2 ;;
-            --assignee=*) assignee_filter="${1#--assignee=}"; shift ;;
-            -T) need_value -T $#; tag_filter="$2"; shift 2 ;;
-            --tag=*) tag_filter="${1#--tag=}"; shift ;;
-            -t) need_value -t $#; type_filter="$2"; shift 2 ;;
-            --type=*) type_filter="${1#--type=}"; shift ;;
-            -p) need_value -p $#; priority_filter="$2"; shift 2 ;;
-            --priority=*) priority_filter="${1#--priority=}"; shift ;;
-            *) shift ;;
-        esac
+        if parse_list_filter "$@"; then shift "$F_SHIFT"; else shift; fi
     done
-
-    validate_list_filters "$type_filter" "$priority_filter" || return 1
+    validate_list_filters || return 1
 
     has_tickets || return 0
 
-    awk -v assignee_filter="$assignee_filter" -v tag_filter="$tag_filter" \
-        -v type_filter="$type_filter" -v priority_filter="$priority_filter" '
-    BEGIN { FS=": "; in_front=0 }
-    FNR==1 {
-        if (prev_file) store()
-        id=""; status=""; title=""; deps=""; priority=""; assignee=""; tags=""; type=""; in_front=0
-        prev_file=FILENAME
-    }
-    /^---$/ { in_front = !in_front; next }
-    in_front && /^id:/ { id = $2 }
-    in_front && /^status:/ { status = $2 }
-    in_front && /^type:/ { type = $2 }
-    in_front && /^priority:/ { priority = $2 }
-    in_front && /^assignee:/ { assignee = $2 }
-    in_front && /^tags:/ { tags = $2; gsub(/[\[\] ]/, "", tags) }
-    in_front && /^deps:/ {
-        deps = $2
-        gsub(/[\[\] ]/, "", deps)
-    }
-    !in_front && /^# / && title == "" { title = substr($0, 3) }
-    function has_tag(tags_str, tag,    i, n, arr) {
-        n = split(tags_str, arr, ",")
-        for (i = 1; i <= n; i++) if (arr[i] == tag) return 1
-        return 0
-    }
-    function store() {
-        if (id != "") {
-            statuses[id] = status
-            titles[id] = title
-            deps_raw[id] = deps
-            priorities[id] = (priority != "") ? priority : 2
-            types[id] = (type != "") ? type : "task"
-            assignees[id] = assignee
-            all_tags[id] = tags
-        }
-    }
+    list_awk "$LIST_AWK"'
     END {
-        if (prev_file) store()
+        finish_scan()
         # Find blocked tickets: active with at least one dep not closed
         for (id in statuses) {
             status = statuses[id]
             if (status != "open" && status != "in_progress") continue
-            if (assignee_filter != "" && assignees[id] != assignee_filter) continue
-            if (tag_filter != "" && !has_tag(all_tags[id], tag_filter)) continue
-            if (type_filter != "" && types[id] != type_filter) continue
-            if (priority_filter != "" && priorities[id] + 0 != priority_filter + 0) continue
+            if (!passes(id, priorities[id])) continue
 
-            deps = deps_raw[id]
-            if (deps == "") continue
-
-            blocked = 0
-            n = split(deps, arr, ",")
+            # List only the blockers that are not closed
+            blockers = ""
+            n = split(deps_raw[id], arr, ",")
             for (i = 1; i <= n; i++) {
                 dep = arr[i]
                 if (dep != "" && statuses[dep] != "closed") {
-                    blocked = 1
-                    break
+                    blockers = (blockers == "") ? dep : blockers ", " dep
                 }
             }
-            if (blocked) {
-                # Build list of only open blockers
-                blockers = ""
-                n = split(deps, arr, ",")
-                for (i = 1; i <= n; i++) {
-                    dep = arr[i]
-                    if (dep != "" && statuses[dep] != "closed") {
-                        blockers = (blockers == "") ? dep : blockers ", " dep
-                    }
-                }
+            if (blockers != "") {
                 output[++count] = sprintf("%s|%s|%s|%s|[%s]", priorities[id], id, status, titles[id], blockers)
             }
         }
@@ -2009,6 +2074,8 @@ Commands:
     -s, --slug             Use slug instead of random suffix in ID; the prefix is added
                            automatically (e.g., --slug fix-login)
   set <id> <field> <value> Set title|type|priority|assignee|parent|tags (empty clears)
+  tag <id> [+]X.. [-Y..]   Add tag X (bare or +X) and remove tag Y; prints the result
+  tags                     List tags in use, with counts of open and closed tickets
   start <id>               Set status to in_progress
   claim <id> [-a X]        Start a ticket and assign it; fails if someone else has it
   close <id> [options]     Set status to closed (refuses if children are open)
@@ -2028,14 +2095,18 @@ Commands:
   next [filters]           Show the single highest-priority ready ticket
   blocked [filters]        List open/in-progress tickets with unresolved deps
   closed [--limit=N] [filters]  List recently closed tickets (default 20, newest first)
-    Filters for ls, ready, next, blocked and closed (exact match, one value each):
+    Filters for ls, ready, next, blocked and closed (exact match):
     -a, --assignee=X       Assigned to X
-    -T, --tag=X            Has tag X
+    -T, --tag=X            Has tag X; repeat for tickets that have all of them
+    --not-tag=X            Does not have tag X; may be repeated
     -t, --type=X           Type is X
     -p, --priority=N       Priority is N (ready and next use the inherited priority)
+    --standalone           Leave out epics, tickets with a parent, and tickets an epic
+                           depends on
   show <id>                Display ticket
   add-note <id> [-a X] [text]  Append timestamped note (or pipe via stdin)
-  check                    Report broken references and invalid fields; exits 1 if any
+  check                    Report broken references, invalid fields and tags missing
+                           from .tickets/.tags (if it exists); exits 1 if any
   browse [--status=X] [--print]  Browse tickets grouped by parent in fzf, with a preview
                            (X may be a comma list; starts on open,in_progress, --status=
                            for all. --print writes the list to stdout instead; for humans,
@@ -2068,6 +2139,7 @@ Planning a feature:
   - Check: $cmd dep tree <epic>, then $cmd next returns real work and $cmd check is clean
 
 Change fields with set and the status commands rather than editing frontmatter.
+Use tag to add or remove one tag: set <id> tags replaces the whole list.
 $cmd never runs git; ticket files are committed like any other change.
 
 Tickets stored as markdown files in .tickets/
@@ -2088,6 +2160,8 @@ esac
 case "${1:-help}" in
     create) shift; cmd_create "$@" ;;
     set)    shift; cmd_set "$@" ;;
+    tag)    shift; cmd_tag "$@" ;;
+    tags)   shift; cmd_tags "$@" ;;
     start)  shift; cmd_start "$@" ;;
     claim)  shift; cmd_claim "$@" ;;
     close)  shift; cmd_close "$@" ;;

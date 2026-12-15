@@ -73,6 +73,29 @@ called. Without the file, the prefix is derived from the name of the directory t
 `tk` is a portable bash script requiring only coreutils, so it works out of the box on any POSIX
 system with bash installed. The optional `browse` command also needs fzf.
 
+## Tags
+
+`tk tag <id> graphics -afgame4` adds and removes single tags and prints the resulting list;
+`tk set <id> tags ...` replaces the whole list. `tk tags` lists the tags in use, with the number of
+open (including in progress) and closed tickets for each.
+
+The listing filters combine: `tk ls -T afgame4 -T graphics` lists tickets with both tags, and
+`--not-tag=X` leaves out tickets with tag X. `--standalone` leaves out epics, tickets with a
+parent and tickets that an epic depends on, which leaves the work outside any epic.
+
+An optional `.tickets/.tags` file lists the known tags, separated by spaces or newlines, with `#`
+starting a comment:
+
+```
+# areas
+ui backend graphics audio
+# milestones
+afgame4
+```
+
+When the file exists, `tk check` reports each ticket tag that is not in it, and `create`, `set`
+and `tag` print a warning for such a tag but still write it. Without the file, any tag is accepted.
+
 ## Browsing tickets
 
 `tk browse` opens the tickets in [fzf](https://github.com/junegunn/fzf), which is the only command
@@ -142,6 +165,8 @@ Commands:
     -s, --slug             Use slug instead of random suffix in ID; the prefix is added
                            automatically (e.g., --slug fix-login)
   set <id> <field> <value> Set title|type|priority|assignee|parent|tags (empty clears)
+  tag <id> [+]X.. [-Y..]   Add tag X (bare or +X) and remove tag Y; prints the result
+  tags                     List tags in use, with counts of open and closed tickets
   start <id>               Set status to in_progress
   claim <id> [-a X]        Start a ticket and assign it; fails if someone else has it
   close <id> [options]     Set status to closed (refuses if children are open)
@@ -161,14 +186,18 @@ Commands:
   next [filters]           Show the single highest-priority ready ticket
   blocked [filters]        List open/in-progress tickets with unresolved deps
   closed [--limit=N] [filters]  List recently closed tickets (default 20, newest first)
-    Filters for ls, ready, next, blocked and closed (exact match, one value each):
+    Filters for ls, ready, next, blocked and closed (exact match):
     -a, --assignee=X       Assigned to X
-    -T, --tag=X            Has tag X
+    -T, --tag=X            Has tag X; repeat for tickets that have all of them
+    --not-tag=X            Does not have tag X; may be repeated
     -t, --type=X           Type is X
     -p, --priority=N       Priority is N (ready and next use the inherited priority)
+    --standalone           Leave out epics, tickets with a parent, and tickets an epic
+                           depends on
   show <id>                Display ticket
   add-note <id> [-a X] [text]  Append timestamped note (or pipe via stdin)
-  check                    Report broken references and invalid fields; exits 1 if any
+  check                    Report broken references, invalid fields and tags missing
+                           from .tickets/.tags (if it exists); exits 1 if any
   browse [--status=X] [--print]  Browse tickets grouped by parent in fzf, with a preview
                            (X may be a comma list; starts on open,in_progress, --status=
                            for all. --print writes the list to stdout instead; for humans,
@@ -201,6 +230,7 @@ Planning a feature:
   - Check: tk dep tree <epic>, then tk next returns real work and tk check is clean
 
 Change fields with set and the status commands rather than editing frontmatter.
+Use tag to add or remove one tag: set <id> tags replaces the whole list.
 tk never runs git; ticket files are committed like any other change.
 
 Tickets stored as markdown files in .tickets/

@@ -10,6 +10,12 @@ Fork of wedow/ticket trimmed to ticket management only. Changes are relative to 
 - `TK_DIR` environment variable as an alternative to `TICKETS_DIR`; `TK_DIR` wins if both are set
 
 ### Added
+- `tag <id> X -Y` adds and removes single tags and prints the resulting list
+- `tags` command: the tags in use with counts of open and closed tickets
+- `--not-tag=X` and `--standalone` filters for `ls`, `ready`, `next`, `blocked` and `closed`;
+  `--standalone` leaves out epics, tickets with a parent and tickets an epic depends on
+- Optional `.tickets/.tags` file of known tags: `check` reports other tags, and `create`, `set`
+  and `tag` warn about them
 - `browse` command: interactive fzf view of tickets grouped under their parents, starting on
   open and in_progress tickets, with status filter keys, a `tk show` preview and Enter to read
   in `$PAGER`; `--status` takes a comma-separated list; `--print` writes the list without fzf.
@@ -35,6 +41,10 @@ Fork of wedow/ticket trimmed to ticket management only. Changes are relative to 
 - `TK_ASSIGNEE` environment variable for the default assignee, claimant and note author
 
 ### Changed
+- Repeated `-T/--tag` filters list tickets that have all the tags; before, only the last one
+  applied
+- Listing commands read frontmatter only up to its closing `---`, so a `---` rule in a ticket
+  body no longer makes later lines count as fields
 - Without `.tickets/.prefix`, the ID prefix comes from the directory that contains `.tickets/`,
   not the current directory, so creating tickets from a subdirectory no longer changes the prefix.
   Derived prefixes are lowercase letters and digits only (`MyApp.v2` gives `mv`, not `MyA`)
